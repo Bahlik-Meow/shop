@@ -1,4 +1,4 @@
-app.use(express.static('C:/Users/azrib/Desktop/shop'));ы
+app.use(express.static('C:/Users/azrib/Desktop/shop'));
 
 require('dotenv').config();
 const express = require('express');
