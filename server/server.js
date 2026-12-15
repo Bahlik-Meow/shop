@@ -1,17 +1,18 @@
-
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
-
-
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const path = require('path');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-const path = require('path');
+// Отдаем файлы сайта
 app.use(express.static('C:/Users/azrib/Desktop/shop'));
+
 const pool = mysql.createPool({
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
@@ -21,81 +22,92 @@ const pool = mysql.createPool({
   connectionLimit: 10
 });
 
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
-// ---------- Товары и категории ----------
+// ---------- Товары ----------
 app.get('/api/products', async (req, res) => {
   try {
     const [rows] = await pool.execute(
       `SELECT p.id, p.title, p.price, p.stock, c.name AS category
-       FROM products p
-       JOIN categories c ON c.id = p.category_id
-       ORDER BY p.id`
+       FROM products p JOIN categories c ON c.id = p.category_id ORDER BY p.id`
     );
     res.json(rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Ошибка сервера' });
-  }
+  } catch (err) { res.status(500).json({ error: 'Ошибка сервера' }); }
 });
 
-app.get('/api/categories', async (req, res) => {
+// ---------- Регистрация ----------
+app.post('/api/register', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'Email и пароль обязательны' });
   try {
-    const [rows] = await pool.execute('SELECT id, name FROM categories ORDER BY id');
-    res.json(rows);
+    const hash = await bcrypt.hash(password, 10);
+    const [result] = await pool.execute(
+      'INSERT INTO users (email, password_hash) VALUES (?, ?)',
+      [email, hash]
+    );
+    res.status(201).json({ id: result.insertId, email });
   } catch (err) {
-    console.error(err);
+    if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Пользователь уже существует' });
     res.status(500).json({ error: 'Ошибка сервера' });
   }
 });
 
-// ---------- Оформление заказа (транзакция) ----------
+// ---------- Вход ----------
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'Email и пароль обязательны' });
+  try {
+    const [rows] = await pool.execute('SELECT * FROM users WHERE email = ?', [email]);
+    if (rows.length === 0) return res.status(401).json({ error: 'Неверный email или пароль' });
+    const user = rows[0];
+    const ok = await bcrypt.compare(password, user.password_hash);
+    if (!ok) return res.status(401).json({ error: 'Неверный email или пароль' });
+
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role },
+      process.env.JWT_SECRET,
+      { expiresIn: '24h' }
+    );
+    res.json({ token, user: { id: user.id, email: user.email, role: user.role } });
+  } catch (err) { res.status(500).json({ error: 'Ошибка сервера' }); }
+});
+
+// ---------- Оформление заказа (защищено токеном) ----------
 app.post('/api/checkout', async (req, res) => {
-  const { customerName, items } = req.body;
-  if (!customerName || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Некорректные данные заказа' });
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Требуется авторизация' });
+  }
+  const token = authHeader.split(' ')[1];
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch (err) {
+    return res.status(401).json({ error: 'Неверный или просроченный токен' });
   }
 
-  // Объединяем повторяющиеся товары: { id -> количество }
-  const wanted = new Map();
-  for (const item of items) {
-    const id = Number(item.id);
-    const qty = Number(item.quantity);
-    if (!Number.isInteger(id) || !Number.isInteger(qty) || qty <= 0) {
-      return res.status(400).json({ error: 'Некорректные данные заказа' });
-    }
-    wanted.set(id, (wanted.get(id) || 0) + qty);
+  const { items } = req.body;
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'Некорректные данные заказа' });
   }
 
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-
     let total = 0;
     const lines = [];
-    for (const [id, qty] of wanted) {
+    for (const item of items) {
       const [found] = await conn.execute(
-        'SELECT id, title, price, stock FROM products WHERE id = ? FOR UPDATE',
-        [id]
+        'SELECT id, title, price, stock FROM products WHERE id = ? FOR UPDATE', [item.id]
       );
-      if (found.length === 0) throw new HttpError(404, 'Товар не найден');
+      if (found.length === 0) throw new Error('Товар не найден');
       const product = found[0];
-      if (product.stock < qty) {
-        throw new HttpError(409, 'Недостаточно товара: ' + product.title);
-      }
-      total += Number(product.price) * qty;
-      lines.push({ id, qty, price: product.price });
+      if (product.stock < item.quantity) throw new Error('Недостаточно товара: ' + product.title);
+      total += Number(product.price) * item.quantity;
+      lines.push({ id: item.id, qty: item.quantity, price: product.price });
     }
-    total = Math.round(total * 100) / 100;
 
     const [order] = await conn.execute(
-      'INSERT INTO orders (customer_name, total) VALUES (?, ?)',
-      [customerName, total]
+      'INSERT INTO orders (customer_name, total, user_id) VALUES (?, ?, ?)',
+      [decoded.email, total, decoded.id]
     );
     for (const line of lines) {
       await conn.execute(
@@ -112,42 +124,28 @@ app.post('/api/checkout', async (req, res) => {
     res.status(201).json({ orderId: order.insertId, total });
   } catch (err) {
     await conn.rollback();
-    if (err instanceof HttpError) {
-      return res.status(err.status).json({ error: err.message });
-    }
-    console.error(err);
-    res.status(500).json({ error: 'Ошибка сервера' });
-  } finally {
-    conn.release();
-  }
+    res.status(400).json({ error: err.message });
+  } finally { conn.release(); }
 });
 
-// ---------- Поиск ----------
-// НЕБЕЗОПАСНЫЙ вариант (только для демонстрации атаки): запрос собирается склейкой строк
+// ---------- Поиск (из Шага 7) ----------
 app.get('/api/search-unsafe', async (req, res) => {
+  const q = req.query.title || '';
   try {
-    const q = req.query.title || '';
     const sql = "SELECT id, title, price FROM products WHERE title LIKE '%" + q + "%'";
     const [rows] = await pool.query(sql);
     res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// БЕЗОПАСНЫЙ вариант: значение передаётся параметром
 app.get('/api/search', async (req, res) => {
+  const q = req.query.title || '';
   try {
-    const q = req.query.title || '';
     const [rows] = await pool.execute(
-      'SELECT id, title, price FROM products WHERE title LIKE ?',
-      ['%' + q + '%']
+      'SELECT id, title, price FROM products WHERE title LIKE ?', ['%' + q + '%']
     );
     res.json(rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Ошибка сервера' });
-  }
+  } catch (err) { res.status(500).json({ error: 'Ошибка сервера' }); }
 });
 
 app.listen(process.env.PORT, () => {
